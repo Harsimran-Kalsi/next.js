@@ -10,16 +10,17 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use turbo_rcstr::{RcStr, rcstr};
-use turbo_tasks::{ResolvedVc, TurboTasks, Vc};
+use turbo_tasks::{ReadRef, ResolvedVc, TurboTasks, Vc};
 use turbo_tasks_backend::{BackendOptions, TurboTasksBackend, noop_backing_storage};
 use turbo_tasks_fs::{
     DiskFileSystem, DiskFileSystemMap, DiskWatcherConfig, FileContent, FileSystemPath,
 };
 use turbopack_go::{
     GoBuildContext, GoBuildOptions, GoBuildOutcome, GoBuildSession, GoBundleResult, GoDeclarations,
-    GoSessionPool, GoSourceSelection, GoSourceSet, GoTarget, GoToolchainOptions, filesystem,
-    filesystem_with_poll_interval, go_bundle_from_sources, go_bundle_with_generated_files,
-    go_declarations, go_source_set, read_with_validated_inputs,
+    GoExports, GoSessionPool, GoSourceSelection, GoSourceSet, GoTarget, GoToolchainOptions,
+    filesystem, filesystem_with_poll_interval, go_bundle_from_sources,
+    go_bundle_with_generated_files, go_declarations, go_exports, go_source_set,
+    read_with_validated_inputs,
 };
 
 fn copy_tree(source: &Path, target: &Path) -> Result<()> {
@@ -1239,6 +1240,13 @@ fn selected_declarations(
     )
 }
 #[turbo_tasks::function(operation, root)]
+fn selected_exports(sources: ResolvedVc<GoSourceSet>, options: GoBuildOptions) -> Vc<GoExports> {
+    go_exports(
+        *sources,
+        GoBuildSession::persistent("source-set-test".into(), options),
+    )
+}
+#[turbo_tasks::function(operation, root)]
 fn selected_bundle(
     sources: ResolvedVc<GoSourceSet>,
     options: GoBuildOptions,
@@ -1596,4 +1604,162 @@ fn framework_filesystem(path: RcStr) -> Vc<DiskFileSystem> {
         DiskWatcherConfig::default(),
         DiskFileSystemMap::empty(),
     )
+}
+
+async fn scan_exports(session: &Session, directory: &str) -> Result<ReadRef<GoExports>> {
+    let root = FileSystemPath {
+        fs: ResolvedVc::upcast(session.fs),
+        path: rcstr!(""),
+    };
+    let directory = root.join(directory)?;
+    let options = session.go_context.options.clone();
+    session
+        .tt
+        .run_once(async move {
+            let sources = selected_sources(
+                root,
+                directory,
+                GoSourceSelection::Directory,
+                options.clone(),
+            )
+            .resolve()
+            .strongly_consistent()
+            .await?;
+            selected_exports(sources, options)
+                .read_strongly_consistent()
+                .await
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exports_scan_reports_supported_and_rejected_functions() -> Result<()> {
+    let session = Session::new().await?;
+    let directory = "internal/exported";
+    session
+        .write(
+            &format!("{directory}/misspelled.go"),
+            "package exported\nfunc Echo(text strng) strng { return text }\n",
+        )
+        .await?;
+    let exports = scan_exports(&session, directory).await?;
+    assert_eq!(exports.package, rcstr!("exported"));
+    let summary = |name: &str| {
+        let function = exports
+            .functions
+            .iter()
+            .find(|function| function.name == name)
+            .unwrap();
+        let parameters = function
+            .parameters
+            .iter()
+            .map(|parameter| format!("{} {}", parameter.name, parameter.r#type))
+            .collect::<Vec<_>>();
+        (
+            parameters,
+            function.results.clone(),
+            function.r#async,
+            function.position.line,
+        )
+    };
+    let names = exports
+        .functions
+        .iter()
+        .map(|function| function.name.as_str())
+        .collect::<Vec<_>>();
+    // The misspelled type is the compiler's to report, so `Echo` passes the scan.
+    assert_eq!(names, ["Echo", "Locate", "Sum"]);
+    assert_eq!(
+        summary("Sum"),
+        (
+            vec!["values []int".into()],
+            vec![rcstr!("int"), rcstr!("error")],
+            false,
+            13
+        )
+    );
+    assert_eq!(
+        summary("Locate"),
+        (
+            vec!["name string".into()],
+            vec![rcstr!("*Point"), rcstr!("error")],
+            true,
+            21
+        )
+    );
+    assert_eq!(
+        summary("Echo"),
+        (vec!["text strng".into()], vec![rcstr!("strng")], false, 2)
+    );
+    let problems = exports
+        .problems
+        .iter()
+        .map(|problem| {
+            (
+                problem.function.as_deref().unwrap_or_default(),
+                problem.message.as_str(),
+                problem.position.file.as_str(),
+                problem.position.line,
+                problem.position.column,
+            )
+        })
+        .collect::<Vec<_>>();
+    let file = "internal/exported/exported.go";
+    assert_eq!(
+        problems,
+        [
+            (
+                "Drain",
+                "parameter values has type chan int: channels aren't supported",
+                file,
+                25,
+                12
+            ),
+            (
+                "Since",
+                "parameter start has type time.Time: types from other packages aren't supported \
+                 yet",
+                file,
+                27,
+                12
+            ),
+        ]
+    );
+    session.stop().await;
+    Ok(())
+}
+
+// The scanner can't tell which package a dot-imported type comes from, so `Fetch(c Client)`
+// would look like a misspelling and pass. The dot import is a problem at the package instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exports_scan_rejects_dot_imports() -> Result<()> {
+    let session = Session::new().await?;
+    let exports = scan_exports(&session, "internal/dotimport").await?;
+    assert!(exports.functions.is_empty());
+    let problems = exports
+        .problems
+        .iter()
+        .map(|problem| {
+            (
+                problem.function.clone(),
+                problem.message.as_str(),
+                problem.position.file.as_str(),
+                problem.position.line,
+                problem.position.column,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        problems,
+        [(
+            None,
+            "dot imports aren't supported: the scanner can't tell which package a dot-imported \
+             type comes from",
+            "internal/dotimport/dotimport.go",
+            4,
+            8
+        )]
+    );
+    session.stop().await;
+    Ok(())
 }

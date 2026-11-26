@@ -53,7 +53,10 @@ use turbo_tasks_fs::{File, FileContent, FileSystemEntryType, FileSystemPath, to_
 use turbo_tasks_hash::HashAlgorithm;
 use turbopack::{
     ModuleAssetContext,
-    module_options::{ModuleOptionsContext, RuleCondition, transition_rule::TransitionRule},
+    module_options::{
+        ModuleOptionsContext, ModuleRule, ModuleRuleEffect, ModuleType, RuleCondition,
+        transition_rule::TransitionRule,
+    },
     transition::{FullContextTransition, Transition, TransitionOptions},
 };
 use turbopack_core::{
@@ -87,6 +90,7 @@ use turbopack_resolve::{ecmascript::cjs_resolve, resolve_options_context::Resolv
 use crate::{
     dynamic_imports::{NextDynamicChunkAvailability, collect_next_dynamic_chunks},
     font::FontManifest,
+    go_import::GoImportModuleType,
     loadable_manifest::create_react_loadable_manifest,
     module_graph::{ClientReferencesGraphs, NextDynamicGraphs, ServerActionsGraphs},
     nft::{EndpointTraceResult, trace_endpoint},
@@ -250,12 +254,13 @@ impl AppProject {
         ))
     }
 
+    /// The RSC options, plus the module rule that makes a `.go` file a Go import.
     #[turbo_tasks::function]
     async fn native_rsc_runtime_module_options_context(
         self: Vc<Self>,
     ) -> Result<Vc<ModuleOptionsContext>> {
         let project = self.project();
-        Ok(get_server_module_options_context(
+        let mut options = get_server_module_options_context(
             project.project_path().owned().await?,
             project.execution_context(),
             self.native_rsc_runtime_ty().owned().await?,
@@ -267,7 +272,16 @@ impl AppProject {
             project.client_compile_time_info().environment(),
             *project.should_trace().await?,
             project.server_source_map_generation_options(),
-        ))
+        )
+        .owned()
+        .await?;
+        options.module_rules.push(ModuleRule::new(
+            RuleCondition::ResourcePathEndsWith(".go".to_string()),
+            vec![ModuleRuleEffect::ModuleType(ModuleType::Custom(
+                ResolvedVc::upcast(GoImportModuleType::new(project).to_resolved().await?),
+            ))],
+        ));
+        Ok(options.cell())
     }
 
     #[turbo_tasks::function]
@@ -1327,6 +1341,29 @@ async fn is_adapter_build(project: ResolvedVc<Project>) -> Result<bool> {
         && *project.next_config().is_using_adapter().await?)
 }
 
+/// The project's Go session from `owner`, scoped to the project root, with the toolchain from
+/// `TURBOPACK_GO` and the project's watch settings. Used by route.go and by Go imports on the
+/// native RSC runtime.
+pub(crate) async fn project_go_session(
+    project: ResolvedVc<Project>,
+    owner: ResolvedVc<GoSessionPool>,
+    source_root: &FileSystemPath,
+) -> Result<Vc<GoBuildSession>> {
+    let scope = to_sys_path(source_root.clone())
+        .await?
+        .context("native Go compilation requires a disk filesystem")?;
+    let scope: RcStr = scope.to_str().context("non-UTF8 Go project")?.into();
+    let options = GoToolchainOptions {
+        go: std::env::var("TURBOPACK_GO")
+            .unwrap_or_else(|_| "go".into())
+            .into(),
+        tags: rcstr!(""),
+        poll_interval_ms: *project.watch_poll_interval_ms().await?,
+    };
+    let watch = *project.is_watch_enabled().await?;
+    Ok(managed_session(scope, *owner, options, watch))
+}
+
 // The owner probes lazily and retains restored cancellation handles. Framework inputs
 // are translated here; compiler lifecycle and target invariants belong to turbopack-go.
 #[turbo_tasks::function(session_dependent)]
@@ -1414,19 +1451,7 @@ impl Endpoint for GoEndpoint {
             .await?
             .go_sessions
             .context("native Go compilation is not enabled")?;
-        let scope = to_sys_path(source_root.clone())
-            .await?
-            .context("native Go compilation requires a disk filesystem")?;
-        let scope: RcStr = scope.to_str().context("non-UTF8 Go project")?.into();
-        let options = GoToolchainOptions {
-            go: std::env::var("TURBOPACK_GO")
-                .unwrap_or_else(|_| "go".into())
-                .into(),
-            tags: rcstr!(""),
-            poll_interval_ms: *project.watch_poll_interval_ms().await?,
-        };
-        let watch = *project.is_watch_enabled().await?;
-        let session = managed_session(scope, *owner, options, watch);
+        let session = project_go_session(project, owner, &source_root).await?;
         let go_session = session.await?;
         let sources = go_source_set(
             source_root,

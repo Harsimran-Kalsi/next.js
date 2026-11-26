@@ -30,15 +30,18 @@ pub struct GoDeclarations {
 /// writes its result as JSON on stdout.
 #[turbo_tasks::task_input]
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Encode, Decode)]
-enum GoHostTool {
+pub(crate) enum GoHostTool {
     /// `declarations.go`, for [`go_declarations`].
     Declarations,
+    /// `exports.go`, for [`go_exports`](crate::go_exports).
+    Exports,
 }
 
 impl GoHostTool {
     fn source(self) -> &'static str {
         match self {
             Self::Declarations => include_str!("declarations.go"),
+            Self::Exports => include_str!("exports.go"),
         }
     }
 
@@ -46,6 +49,7 @@ impl GoHostTool {
     fn name(self) -> &'static str {
         match self {
             Self::Declarations => "parser",
+            Self::Exports => "exports",
         }
     }
 
@@ -53,6 +57,7 @@ impl GoHostTool {
     fn label(self) -> &'static str {
         match self {
             Self::Declarations => "Go parser",
+            Self::Exports => "Go exports scanner",
         }
     }
 }
@@ -68,7 +73,7 @@ pub async fn go_declarations(
 
 /// Run `tool` with the files of `sources` and return its output. Call it from the task that
 /// caches the parsed result.
-async fn run_host_tool(
+pub(crate) async fn run_host_tool(
     sources: ResolvedVc<GoSourceSet>,
     host_session: ResolvedVc<GoBuildSession>,
     tool: GoHostTool,
