@@ -5,6 +5,10 @@
     "build": {
       "dependsOn": ["@next/bundle-analyzer-ui#build", "^build"],
       "outputs": ["dist/**"]
+    },
+    "pack-for-isolated-tests": {
+      "inputs": ["$TURBO_DEFAULT$", "dist/**", "native/*.node"],
+      "outputs": ["packed.tgz"]
     }
   }
 }
