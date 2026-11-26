@@ -90,7 +90,7 @@ use turbopack_resolve::{ecmascript::cjs_resolve, resolve_options_context::Resolv
 use crate::{
     dynamic_imports::{NextDynamicChunkAvailability, collect_next_dynamic_chunks},
     font::FontManifest,
-    go_import::GoImportModuleType,
+    go_import::{GoImportModuleType, report_go_packages_beyond_the_first},
     loadable_manifest::create_react_loadable_manifest,
     module_graph::{ClientReferencesGraphs, NextDynamicGraphs, ServerActionsGraphs},
     nft::{EndpointTraceResult, trace_endpoint},
@@ -1959,6 +1959,10 @@ impl AppEndpoint {
                 this.page.clone(),
             )
             .await?;
+            // Go imports exist only on the runtime, so its pages check the whole app for them.
+            report_go_packages_beyond_the_first(*project.whole_app_module_graphs().await?.full)
+                .as_side_effect()
+                .await?;
         }
 
         // We only need the client runtime entries for pages not for Route Handlers
