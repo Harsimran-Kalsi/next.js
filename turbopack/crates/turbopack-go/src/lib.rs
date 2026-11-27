@@ -528,13 +528,157 @@ fn module_escape(value: &str) -> String {
     escaped
 }
 
+/// What a build produces. Discovery and compilation are shared; each kind supplies its project
+/// checks, how `go list` and `go build` run, its package rules and its output.
+#[turbo_tasks::task_input]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Encode, Decode)]
+enum GoBuildKind {
+    /// Named files forming one `package main`, with generated files added through `-overlay`.
+    Executable { generated: BTreeMap<RcStr, RcStr> },
+}
+
+/// A `go list` or `go build` command for one kind, with the temporary files it reads.
+struct Invocation {
+    command: Command,
+    /// The directory relative paths in Go's output are resolved against.
+    directory: PathBuf,
+    /// Package arguments, added after the subcommand's own flags.
+    targets: Vec<String>,
+    _temp: tempfile::TempDir,
+}
+
+impl GoBuildKind {
+    /// Project checks after the project's configuration files were observed.
+    fn check_project(&self, project: &Path) -> Result<()> {
+        match self {
+            Self::Executable { .. } => ensure!(
+                !project.join("go.work").exists(),
+                "Go workspaces are not supported in this release"
+            ),
+        }
+        Ok(())
+    }
+
+    /// Checks against the project's module path, once its configuration is read.
+    fn check_module(&self, _module: &str) -> Result<()> {
+        match self {
+            Self::Executable { .. } => Ok(()),
+        }
+    }
+
+    /// Files the build adds to the project's inputs, without reading them from disk.
+    fn generated_files(&self) -> Vec<RcStr> {
+        match self {
+            Self::Executable { generated } => generated.keys().cloned().collect(),
+        }
+    }
+
+    /// Generated packages are task input. They aren't observed or compared between listings.
+    fn is_generated(&self, _pkg: &Package) -> bool {
+        match self {
+            Self::Executable { .. } => false,
+        }
+    }
+
+    /// Start `go <subcommand>` for the entry files in `directory`.
+    fn invocation(
+        &self,
+        go_context: &GoBuildContext,
+        project: &Path,
+        directory: &Path,
+        files: &[RcStr],
+        subcommand: &str,
+    ) -> Result<Invocation> {
+        match self {
+            Self::Executable { generated } => {
+                let overlay = overlay(project, generated)?;
+                let mut command = go_context.command(directory);
+                command.arg(subcommand).arg(format!(
+                    "-overlay={}",
+                    overlay.path().join("overlay.json").display()
+                ));
+                Ok(Invocation {
+                    command,
+                    directory: directory.to_owned(),
+                    targets: arguments(files),
+                    _temp: overlay,
+                })
+            }
+        }
+    }
+
+    /// Package rules for everything `go list` reported, generated packages included.
+    fn check_packages<'a>(&self, packages: impl IntoIterator<Item = &'a Package>) -> Result<()> {
+        match self {
+            Self::Executable { .. } => {
+                let mut main = false;
+                for pkg in packages {
+                    check_listed(pkg)?;
+                    if pkg.standard {
+                        continue;
+                    }
+                    ensure!(
+                        pkg.cgo_files.is_empty(),
+                        "CGO dependencies are unsupported: {}",
+                        pkg.import_path
+                    );
+                    if !pkg.dep_only {
+                        ensure!(
+                            pkg.name == "main" && !main,
+                            "Go inputs must form one package main"
+                        );
+                        main = true;
+                    }
+                }
+                ensure!(main, "Go inputs must define package main");
+            }
+        }
+        Ok(())
+    }
+
+    /// The output's file name, flags `go build` adds, and the output's permissions.
+    fn output(
+        &self,
+        go_context: &GoBuildContext,
+    ) -> (String, &'static [&'static str], Permissions) {
+        match self {
+            Self::Executable { .. } => (
+                format!("program{}", go_context.exe_suffix),
+                &[],
+                Permissions::Executable,
+            ),
+        }
+    }
+}
+
+/// The error `go list` reported for a package or its dependencies, if any.
+fn check_listed(pkg: &Package) -> Result<()> {
+    ensure!(
+        pkg.error.is_none() && pkg.deps_errors.is_empty() && !pkg.incomplete,
+        "{}",
+        pkg.error
+            .as_ref()
+            .or_else(|| pkg.deps_errors.first())
+            .map_or_else(
+                || format!("incomplete Go package: {}", pkg.import_path),
+                |e| {
+                    e.get("Err")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("Go dependency discovery failed")
+                        .to_owned()
+                }
+            )
+    );
+    Ok(())
+}
+
 #[turbo_tasks::task_input]
 #[derive(Clone, Debug, Hash, PartialEq, Eq, Encode, Decode)]
 struct BuildPlan {
     files: Vec<RcStr>,
     inputs: CompilerInputs,
     assembly_flags: BTreeMap<RcStr, RcStr>,
-    generated: BTreeMap<RcStr, RcStr>,
+    kind: GoBuildKind,
 }
 
 #[turbo_tasks::value(shared)]
@@ -661,20 +805,19 @@ async fn list(
     files: &[RcStr],
     go_context: &GoBuildContext,
     project: &Path,
-    generated: &BTreeMap<RcStr, RcStr>,
+    kind: &GoBuildKind,
 ) -> Result<Vec<Package>> {
     go_context
         .cancellation
         .lists
         .fetch_add(1, Ordering::Relaxed);
-    let overlay = overlay(project, generated)?;
-    let mut command = go_context.command(directory);
+    let Invocation {
+        mut command,
+        directory,
+        targets,
+        _temp,
+    } = kind.invocation(go_context, project, directory, files, "list")?;
     command
-        .arg("list")
-        .arg(format!(
-            "-overlay={}",
-            overlay.path().join("overlay.json").display()
-        ))
         .args([
             "-deps",
             "-json=Dir,ImportPath,Name,Standard,Module,GoFiles,IgnoredGoFiles,InvalidGoFiles,\
@@ -686,12 +829,12 @@ async fn list(
             "-trimpath",
         ])
         .arg(format!("-tags={}", go_context.tags))
-        .args(arguments(files));
+        .args(targets);
     let report = process::output(command, &go_context.cancellation.token).await?;
     ensure!(
         report.status.success(),
         "{}",
-        diagnostic(&report.stderr, directory)
+        diagnostic(&report.stderr, &directory)
     );
     Ok(serde_json::Deserializer::from_slice(&report.stdout)
         .into_iter::<Package>()
@@ -909,7 +1052,7 @@ async fn discover(
     root: FileSystemPath,
     files: Vec<RcStr>,
     go_session: ResolvedVc<GoBuildSession>,
-    generated: BTreeMap<RcStr, RcStr>,
+    kind: GoBuildKind,
 ) -> Result<Vc<Discovery>> {
     let go_context = go_session.await?.go_context.clone();
     let _permit = tokio::select! {
@@ -933,10 +1076,7 @@ async fn discover(
         if tracker.dirty || !tracker.inputs.is_current().await? {
             return Ok(None);
         }
-        ensure!(
-            !project.join("go.work").exists(),
-            "Go workspaces are not supported in this release"
-        );
+        kind.check_project(&project)?;
         let config = module_configuration(
             project.to_str().context("non-UTF8 Go project")?.into(),
             tracker.inputs.files[project.join("go.mod").to_str().unwrap()]
@@ -975,8 +1115,13 @@ async fn discover(
                 .await?;
         }
         let module = config.module.as_ref().map_or("", |m| m.path.as_str());
+        kind.check_module(module)?;
         let registered = (tracker.inputs.files.len(), tracker.inputs.directories.len());
-        let packages = list(&directory, &files, &go_context, &project, &generated).await?;
+        let (generated, packages): (Vec<_>, Vec<_>) =
+            list(&directory, &files, &go_context, &project, &kind)
+                .await?
+                .into_iter()
+                .partition(|pkg| kind.is_generated(pkg));
         let assembly_flags = observe_packages(
             &mut tracker,
             &packages,
@@ -992,48 +1137,19 @@ async fn discover(
             registered != (tracker.inputs.files.len(), tracker.inputs.directories.len());
         let structure_changed = !tracker.dirty
             && added_inputs
-            && packages != list(&directory, &files, &go_context, &project, &generated).await?;
+            && packages
+                != list(&directory, &files, &go_context, &project, &kind)
+                    .await?
+                    .into_iter()
+                    .filter(|pkg| !kind.is_generated(pkg))
+                    .collect::<Vec<_>>();
         if tracker.dirty || structure_changed || !tracker.inputs.is_current().await? {
             return Ok(None);
         }
-        let mut main = false;
-        for pkg in &packages {
-            ensure!(
-                pkg.error.is_none() && pkg.deps_errors.is_empty() && !pkg.incomplete,
-                "{}",
-                pkg.error
-                    .as_ref()
-                    .or_else(|| pkg.deps_errors.first())
-                    .map_or_else(
-                        || format!("incomplete Go package: {}", pkg.import_path),
-                        |e| {
-                            e.get("Err")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("Go dependency discovery failed")
-                                .to_owned()
-                        }
-                    )
-            );
-            if pkg.standard {
-                continue;
-            }
-            ensure!(
-                pkg.cgo_files.is_empty(),
-                "CGO dependencies are unsupported: {}",
-                pkg.import_path
-            );
-            if !pkg.dep_only {
-                ensure!(
-                    pkg.name == "main" && !main,
-                    "Go inputs must form one package main"
-                );
-                main = true;
-            }
-        }
-        ensure!(main, "Go inputs must define package main");
+        kind.check_packages(generated.iter().chain(&packages))?;
         Ok::<_, anyhow::Error>(Some(BuildPlan {
             files: files.clone(),
-            generated,
+            kind: kind.clone(),
             inputs: tracker.inputs.compiler_inputs(),
             assembly_flags,
         }))
@@ -1096,29 +1212,30 @@ async fn compile(
     let temp = tempfile::Builder::new()
         .prefix("turbopack-go-output-")
         .tempdir()?;
-    let executable = temp
-        .path()
-        .join(format!("program{}", go_context.exe_suffix));
+    let (output_name, output_flags, permissions) = plan.kind.output(&go_context);
+    let output = temp.path().join(output_name);
     go_context
         .cancellation
         .builds
         .fetch_add(1, Ordering::Relaxed);
-    let overlay = overlay(Path::new(project.as_str()), &plan.generated)?;
-    let mut command = go_context.command(&directory);
+    let Invocation {
+        mut command,
+        directory,
+        targets,
+        _temp,
+    } = plan
+        .kind
+        .invocation(&go_context, project_path, &directory, &plan.files, "build")?;
     command
-        .arg("build")
-        .arg(format!(
-            "-overlay={}",
-            overlay.path().join("overlay.json").display()
-        ))
         .args(["-mod=readonly", "-buildvcs=false", "-trimpath"])
+        .args(output_flags)
         .arg(format!("-tags={}", go_context.tags))
         .arg("-o")
-        .arg(&executable);
+        .arg(&output);
     for (package, flags) in &plan.assembly_flags {
         command.arg(format!("-asmflags={package}={flags}"));
     }
-    command.args(arguments(&plan.files));
+    command.args(targets);
     let report = match process::output(command, &go_context.cancellation.token).await {
         Err(_) if go_context.is_cancelled() => {
             session_failure.await?;
@@ -1135,8 +1252,8 @@ async fn compile(
     }
     let outcome = if report.status.success() {
         Compilation::Success(
-            File::from(std::fs::read(&executable)?)
-                .with_permissions(Permissions::Executable)
+            File::from(std::fs::read(&output)?)
+                .with_permissions(permissions)
                 .cell()
                 .to_resolved()
                 .await?,
@@ -1235,13 +1352,13 @@ async fn bundle(
     root: FileSystemPath,
     mut files: Vec<RcStr>,
     go_session: ResolvedVc<GoBuildSession>,
-    generated: BTreeMap<RcStr, RcStr>,
+    kind: GoBuildKind,
 ) -> Result<Vc<GoBundleResult>> {
     let go_context = go_session.await?.go_context.clone();
-    files.extend(generated.keys().cloned());
+    files.extend(kind.generated_files());
     files.sort();
     files.dedup();
-    let discovery = discover(root.clone(), files, *go_session, generated).await?;
+    let discovery = discover(root.clone(), files, *go_session, kind).await?;
     let outcome = match &discovery.outcome {
         DiscoveryOutcome::Ready(plan) => {
             let project = to_sys_path(root.clone())
@@ -1293,7 +1410,14 @@ pub fn go_bundle(
     files: Vec<RcStr>,
     go_context: GoBuildContext,
 ) -> Vc<GoBundleResult> {
-    bundle(root, files, shared_session(go_context), BTreeMap::new())
+    bundle(
+        root,
+        files,
+        shared_session(go_context),
+        GoBuildKind::Executable {
+            generated: BTreeMap::new(),
+        },
+    )
 }
 
 /// Compile named sources with additional generated files in the same directory. Generated
@@ -1305,7 +1429,12 @@ pub fn go_bundle_with_generated_files(
     go_context: GoBuildContext,
     generated: BTreeMap<RcStr, RcStr>,
 ) -> Vc<GoBundleResult> {
-    bundle(root, files, shared_session(go_context), generated)
+    bundle(
+        root,
+        files,
+        shared_session(go_context),
+        GoBuildKind::Executable { generated },
+    )
 }
 
 /// Session-valued entrypoint for persistent compiler consumers. Generated source
@@ -1317,7 +1446,7 @@ pub fn go_bundle_with_session(
     session: ResolvedVc<GoBuildSession>,
     generated: BTreeMap<RcStr, RcStr>,
 ) -> Vc<GoBundleResult> {
-    bundle(root, files, *session, generated)
+    bundle(root, files, *session, GoBuildKind::Executable { generated })
 }
 
 #[cfg(test)]

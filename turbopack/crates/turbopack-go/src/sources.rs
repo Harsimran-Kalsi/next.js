@@ -8,7 +8,7 @@ use turbo_tasks::{ResolvedVc, Vc};
 use turbo_tasks_fs::{DirectoryContent, DirectoryEntry, FileContent, FileSystemPath, to_sys_path};
 
 use crate::{
-    GoBuildOutcome, GoBuildSession, GoBundleResult, bundle,
+    GoBuildKind, GoBuildOutcome, GoBuildSession, GoBundleResult, bundle,
     inputs::{Inputs, Tracker},
 };
 
@@ -169,6 +169,15 @@ pub async fn go_bundle_from_sources(
     session: ResolvedVc<GoBuildSession>,
     generated: BTreeMap<RcStr, RcStr>,
 ) -> Result<Vc<GoBundleResult>> {
+    bundle_from_sources(sources, session, GoBuildKind::Executable { generated }).await
+}
+
+/// Build `sources` as `kind`, combining the selection's observations with the build's.
+async fn bundle_from_sources(
+    sources: ResolvedVc<GoSourceSet>,
+    session: ResolvedVc<GoBuildSession>,
+    kind: GoBuildKind,
+) -> Result<Vc<GoBundleResult>> {
     let sources = sources.await?;
     let go_context = &session.await?.go_context;
     let mut stale = sources.dirty || !sources.inputs.is_current().await?;
@@ -184,7 +193,7 @@ pub async fn go_bundle_from_sources(
             sources.root.clone(),
             sources.files.keys().cloned().collect(),
             *session,
-            generated,
+            kind,
         )
         .await?;
         stale = !result.is_current().await? || !sources.inputs.is_current().await?;
