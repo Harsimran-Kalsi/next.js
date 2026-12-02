@@ -1,4 +1,15 @@
-import { useEffect, useRef, useState } from 'react'
+'use client'
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import { createPortal } from 'react-dom'
 import type { FlightRouterState } from '../../shared/lib/app-router-types'
 
@@ -27,7 +38,33 @@ function getAnnouncerNode() {
   }
 }
 
-export function AppRouterAnnouncer({ tree }: { tree: FlightRouterState }) {
+const MetadataReadyContext = createContext<(() => void) | null>(null)
+
+// Rendered alongside the resolved metadata, so its effect runs after React has
+// committed the destination's title, including when metadata streams in later.
+export function MetadataReady() {
+  const onReady = useContext(MetadataReadyContext)
+  useEffect(() => {
+    onReady?.()
+  }, [onReady])
+  return null
+}
+
+export function AppRouterAnnouncer({
+  children,
+  tree,
+}: {
+  children: ReactNode
+  tree: FlightRouterState
+}) {
+  const initialTree = useRef(tree)
+  const hasNavigated = useRef(false)
+  useLayoutEffect(() => {
+    // A navigation can finish before the initial page's metadata resolves.
+    // Track it independently of the first metadata-ready notification. The
+    // layout effect runs before MetadataReady's passive effect in this commit.
+    if (tree !== initialTree.current) hasNavigated.current = true
+  }, [tree])
   const [portalNode, setPortalNode] = useState<HTMLElement | null>(null)
 
   useEffect(() => {
@@ -44,7 +81,7 @@ export function AppRouterAnnouncer({ tree }: { tree: FlightRouterState }) {
   const [routeAnnouncement, setRouteAnnouncement] = useState('')
   const previousTitle = useRef<string | undefined>(undefined)
 
-  useEffect(() => {
+  const onMetadataReady = useCallback(() => {
     let currentTitle = ''
     if (document.title) {
       currentTitle = document.title
@@ -57,14 +94,16 @@ export function AppRouterAnnouncer({ tree }: { tree: FlightRouterState }) {
 
     // Only announce the title change, but not for the first load because screen
     // readers do that automatically.
-    if (
-      previousTitle.current !== undefined &&
-      previousTitle.current !== currentTitle
-    ) {
+    if (hasNavigated.current && previousTitle.current !== currentTitle) {
       setRouteAnnouncement(currentTitle)
     }
     previousTitle.current = currentTitle
-  }, [tree])
+  }, [])
 
-  return portalNode ? createPortal(routeAnnouncement, portalNode) : null
+  return (
+    <MetadataReadyContext.Provider value={onMetadataReady}>
+      {children}
+      {portalNode ? createPortal(routeAnnouncement, portalNode) : null}
+    </MetadataReadyContext.Provider>
+  )
 }

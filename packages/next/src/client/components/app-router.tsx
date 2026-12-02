@@ -499,14 +499,15 @@ function Router({
   )
 
   let content = (
-    <RedirectBoundary isActive={true}>
-      {head}
-      {/* RootLayoutBoundary enables detection of Suspense boundaries around the root layout.
+    <AppRouterAnnouncer tree={tree}>
+      <RedirectBoundary isActive={true}>
+        {head}
+        {/* RootLayoutBoundary enables detection of Suspense boundaries around the root layout.
           When users wrap their layout in <Suspense>, this creates the component stack pattern
           "Suspense -> RootLayoutBoundary" which dynamic-rendering.ts uses to allow dynamic rendering. */}
-      <RootLayoutBoundary>{root.tree.data.rsc}</RootLayoutBoundary>
-      <AppRouterAnnouncer tree={tree} />
-    </RedirectBoundary>
+        <RootLayoutBoundary>{root.tree.data.rsc}</RootLayoutBoundary>
+      </RedirectBoundary>
+    </AppRouterAnnouncer>
   )
 
   if (process.env.__NEXT_DEV_SERVER) {

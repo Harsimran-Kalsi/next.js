@@ -1,4 +1,5 @@
 import React, { Suspense, cache } from 'react'
+import { MetadataReady } from '../../client/components/app-router-announcer'
 import type { ParsedUrlQuery } from 'querystring'
 import type { Params } from '../../server/request/params'
 import type { LoaderTree } from '../../server/lib/app-dir-module'
@@ -110,7 +111,13 @@ export function createMetadataComponents({
   }
 
   async function Metadata() {
-    return await getSelectedMetadata()
+    const metadata = await getSelectedMetadata()
+    return (
+      <>
+        {metadata}
+        <MetadataReady />
+      </>
+    )
   }
   Metadata.displayName = 'Next.Metadata'
 
